@@ -17,7 +17,8 @@
 #   python  pip install, compile every file, then start the server
 #
 # The servers get a .env made from .env.sample (or .env.example) with dummy
-# credentials, so they start up but never talk to Global Payments.
+# credentials and every *ENVIRONMENT setting forced to sandbox, so they start
+# up but never talk to Global Payments.
 #
 # A repo whose backends are API only (no home page) can point the check at
 # another path:
@@ -53,31 +54,51 @@ jobs:
       - name: List language folders and their versions
         id: find
         run: |
+          # Every lookup below ends in "|| true": a grep that finds nothing must not
+          # stop the step (bash -e), it just means "use the default".
+
           # Prints the version from a Dockerfile FROM line, e.g. "FROM node:24-alpine" gives 24.
           from_dockerfile() {
-            grep -m1 -oE "^FROM +([^ ]*/)?$2:[0-9]+(\.[0-9]+)?" "$1/Dockerfile" 2>/dev/null | grep -oE '[0-9.]+$'
+            grep -m1 -oE "^FROM +([^ ]*/)?$2:[0-9]+(\.[0-9]+)?" "$1/Dockerfile" 2>/dev/null | grep -oE '[0-9.]+$' || true
           }
 
           matrix='[]'
           add() {
-            echo "Found $1 (version $2)"
-            matrix=$(jq -c --arg lang "$1" --arg version "$2" '. + [{lang: $lang, version: $version}]' <<< "$matrix")
+            echo "Found $1 (version $2${3:+, $3})"
+            matrix=$(jq -c --arg lang "$1" --arg version "$2" --arg tool "${3:-}" '. + [{lang: $lang, version: $version, tool: $tool}]' <<< "$matrix")
           }
 
           if [ -d dotnet ]; then
-            # <TargetFramework>net10.0</TargetFramework> gives 10.0.x
-            v=$(find dotnet -name '*.csproj' -not -path '*/obj/*' -exec grep -ho '<TargetFramework>net[0-9.]*' {} + | head -1 | grep -oE '[0-9.]+$')
-            add dotnet "${v:-10.0}.x"
+            # A global.json sdk version wins. Otherwise the highest target framework,
+            # single or multi: <TargetFrameworks>net8.0;net10.0</TargetFrameworks> gives 10.0.x
+            v=$(cat dotnet/global.json global.json 2>/dev/null | jq -r '.sdk.version // empty' 2>/dev/null | head -1 || true)
+            if [ -z "$v" ]; then
+              v=$(find dotnet -name '*.csproj' -not -path '*/obj/*' -exec grep -hoE '<TargetFrameworks?>[^<]+' {} + 2>/dev/null \
+                | grep -oE 'net[0-9]+\.[0-9]+' | sort -V | tail -1 | grep -oE '[0-9.]+$' || true)
+              v="${v:-10.0}.x"
+            fi
+            add dotnet "$v"
           fi
 
           if [ -d java ]; then
-            v=$(grep -m1 -oE '<(maven\.compiler\.release|maven\.compiler\.source|java\.version|release)>[0-9]+' java/pom.xml 2>/dev/null | grep -oE '[0-9]+$')
-            add java "${v:-21}"
+            if [ -f java/pom.xml ]; then
+              tool=maven
+              # <maven.compiler.release>21</...> gives 21, an old style 1.8 gives 8
+              v=$(grep -m1 -oE '<(maven\.compiler\.release|maven\.compiler\.source|java\.version|release)>(1\.)?[0-9]+' java/pom.xml \
+                | grep -oE '[0-9]+$' || true)
+            else
+              tool=gradle
+              # jvmToolchain(17), JavaLanguageVersion.of(17), JavaVersion.VERSION_17 or sourceCompatibility = '17'
+              v=$(cat java/build.gradle java/build.gradle.kts 2>/dev/null \
+                | grep -m1 -oE "(jvmToolchain\(|JavaLanguageVersion\.of\(|JavaVersion\.VERSION_(1_)?|sourceCompatibility *= *['\"]?)[0-9]+" \
+                | grep -oE '[0-9]+$' || true)
+            fi
+            add java "${v:-21}" "$tool"
           fi
 
           if [ -d go ]; then
             # setup-go reads the exact version from go.mod, this is just for the log
-            add go "$(grep -m1 -oE '^go [0-9.]+' go/go.mod | cut -d' ' -f2)"
+            add go "$(grep -m1 -oE '^go [0-9.]+' go/go.mod | cut -d' ' -f2 || true)"
           fi
 
           if [ -d nodejs ]; then
@@ -94,6 +115,11 @@ jobs:
           if [ -d python ]; then
             v=$(from_dockerfile python python)
             add python "${v:-3.12}"
+          fi
+
+          if [ "$matrix" = '[]' ]; then
+            echo "::error::No backend folders found. Looked for dotnet, java, go, nodejs, php and python at the top of the repo."
+            exit 1
           fi
 
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
@@ -130,7 +156,7 @@ jobs:
         with:
           distribution: temurin
           java-version: ${{ matrix.version }}
-          cache: maven
+          cache: ${{ matrix.tool }}
 
       - name: Set up Go
         if: matrix.lang == 'go'
@@ -173,9 +199,12 @@ jobs:
           if [ -f pom.xml ]; then
             mvn -B -q package -DskipTests
           elif [ -f gradlew ]; then
+            chmod +x gradlew
             ./gradlew assemble
+          elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+            gradle assemble
           else
-            echo "::error::No pom.xml or gradlew in java/"
+            echo "::error::No pom.xml or Gradle build in java/"
             exit 1
           fi
 
@@ -220,8 +249,15 @@ jobs:
             echo "No .env.sample or .env.example, starting without a .env"
             exit 0
           fi
-          # Keys, secrets and ids get a dummy value, the rest (environment, urls, rates) stays as in the sample
-          sed -E 's/^([A-Z0-9_]*(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|_ID|_STR)[A-Z0-9_]*)=.*/\1=dummy/' "$sample" > .env
+          # Keys, secrets and ids get a dummy value and every *ENVIRONMENT setting is
+          # forced to sandbox, so a sample can never start in production mode. The
+          # samples treat anything other than "production" as sandbox or TEST.
+          # The rest (urls, rates) stays as in the sample.
+          sed -E \
+            -e 's/^([A-Z0-9_]*(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|_ID|_STR)[A-Z0-9_]*)=.*/\1=dummy/' \
+            -e 's/^([A-Z0-9_]*ENVIRONMENT)=.*/\1=sandbox/' \
+            "$sample" > .env
+          grep -q '^GP_API_ENVIRONMENT=' .env || echo 'GP_API_ENVIRONMENT=sandbox' >> .env
 
       - name: Start the server and load the home page
         if: contains(fromJSON('["nodejs", "php", "python"]'), matrix.lang)
@@ -236,13 +272,23 @@ jobs:
           esac
 
           echo "Running: $start"
+          # Job control puts the server in its own process group, so stop() also
+          # ends the children (npm starts node, php -S forks workers) and nothing
+          # is left running after the step.
+          set -m
           $start > server.log 2>&1 &
           server=$!
+          # shellcheck disable=SC2329 # called by the trap
+          stop() {
+            kill -TERM -- "-$server" 2>/dev/null || true
+            sleep 1
+            kill -KILL -- "-$server" 2>/dev/null || true
+          }
+          trap stop EXIT
 
           for _ in $(seq 1 30); do
             if curl -fs -o /dev/null --max-time 5 "http://127.0.0.1:$PORT$HOME_PAGE"; then
               echo "$HOME_PAGE loaded on port $PORT"
-              kill "$server"
               exit 0
             fi
             if ! kill -0 "$server" 2>/dev/null; then
@@ -255,7 +301,6 @@ jobs:
           echo "::error::$HOME_PAGE did not load on port $PORT"
           echo "--- server.log ---"
           cat server.log
-          kill "$server" 2>/dev/null || true
           exit 1
 
   # One check with a fixed name, handy for branch protection
