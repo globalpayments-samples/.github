@@ -17,8 +17,10 @@
 #   python  pip install, compile every file, then start the server
 #
 # The servers get a .env made from .env.sample (or .env.example) with dummy
-# credentials and every *ENVIRONMENT setting forced to sandbox, so they start
-# up but never talk to Global Payments.
+# credentials, and any *ENVIRONMENT setting that is empty or says production
+# or live is set to sandbox, so they start up but never talk to Global Payments.
+# Other values (TEST, sandbox) stay as in the sample, some backends only accept
+# TEST or PRODUCTION.
 #
 # A repo whose backends are API only (no home page) can point the check at
 # another path:
@@ -249,13 +251,17 @@ jobs:
             echo "No .env.sample or .env.example, starting without a .env"
             exit 0
           fi
-          # Keys, secrets and ids get a dummy value and every *ENVIRONMENT setting is
-          # forced to sandbox, so a sample can never start in production mode. The
-          # samples treat anything other than "production" as sandbox or TEST.
+          # Keys, secrets and ids get a dummy value. An *ENVIRONMENT setting that is
+          # empty or says production or live becomes sandbox, so a sample can never
+          # start in production mode. Any other value (TEST, sandbox) is kept as the
+          # sample has it, because some backends only accept TEST or PRODUCTION
+          # (portico-apple-pay-payments). A comment after the value is dropped.
           # The rest (urls, rates) stays as in the sample.
           sed -E \
             -e 's/^([A-Z0-9_]*(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|_ID|_STR)[A-Z0-9_]*)=.*/\1=dummy/' \
-            -e 's/^([A-Z0-9_]*ENVIRONMENT)=.*/\1=sandbox/' \
+            -e 's/^([A-Z0-9_]*ENVIRONMENT)=[^A-Za-z]*([Pp][Rr][Oo][Dd]|[Ll][Ii][Vv][Ee]).*/\1=sandbox/' \
+            -e 's/^([A-Z0-9_]*ENVIRONMENT)=[[:space:]]*$/\1=sandbox/' \
+            -e 's/^([A-Z0-9_]*ENVIRONMENT=[A-Za-z]+)[[:space:]]+#.*/\1/' \
             "$sample" > .env
           grep -q '^GP_API_ENVIRONMENT=' .env || echo 'GP_API_ENVIRONMENT=sandbox' >> .env
 
